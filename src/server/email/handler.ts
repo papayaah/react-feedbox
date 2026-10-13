@@ -1,11 +1,12 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { EmailIdentity, EmailMailboxConfig, EmailMessage, EmailTicket } from '../../email/types';
 import { createBrevoEmailTransport, EmailDeliveryError } from './transport';
+import { EmailInboxError } from './inbox-error';
 
 const EMAIL = /^[^\s<>@,;]+@[^\s<>@,;]+\.[^\s<>@,;]+$/;
 const REQUEST_ID = /^[a-zA-Z0-9_-]{8,100}$/;
 const MESSAGE_ID = /^<[^\s<>]{1,500}>$/;
-export const EMAIL_ACTIONS = new Set(['email_status', 'list_email_threads', 'get_email_thread', 'send_email', 'receive_email', 'mark_email_read']);
+export const EMAIL_ACTIONS = new Set(['email_status', 'list_email_threads', 'get_email_thread', 'send_email', 'receive_email', 'mark_email_read', 'sync_email_inbox', 'connect_email_inbox']);
 
 const json = (body: unknown, status = 200) => Response.json(body, { status });
 const str = (value: unknown) => typeof value === 'string' ? value.trim() : '';
@@ -118,15 +119,29 @@ export function createEngageEmailHandler(config: EmailHandlerConfig) {
       if (conversation?.ticket.userEmail.toLowerCase() === from) { ticket = conversation.ticket; break; }
     }
     const id = `in_${createHash('sha256').update(providerMessageId).digest('hex')}`;
-    ticket ||= { id: `email_${id}`, subject, message: text, userEmail: from,
+    const threadKey = str(input.threadKey).slice(0, 500);
+    let sourceTicketId = threadKey ? `email_thread_${createHash('sha256').update(`${config.sender.email}:${threadKey}:${from}`).digest('hex')}` : `email_${id}`;
+    if (!ticket && threadKey) {
+      const previousThread = await store.getConversation(sourceTicketId);
+      if (previousThread?.ticket.userEmail.toLowerCase() === from) ticket = previousThread.ticket;
+      else if (previousThread) sourceTicketId = `email_${id}`;
+    }
+    const newTicket = !ticket;
+    ticket ||= { id: sourceTicketId, subject, message: text, userEmail: from,
       userName: str(input.fromName).slice(0, 200), category: 'EMAIL', status: 'open', createdAt: new Date().toISOString() };
     const attachments = Array.isArray(input.attachments) ? input.attachments.slice(0, 30).flatMap(item => {
       if (!item || typeof item !== 'object') return [];
       return [{ name: str(item.name).slice(0, 255), contentType: str(item.contentType).slice(0, 100),
         size: typeof item.size === 'number' && Number.isFinite(item.size) && item.size >= 0 ? item.size : 0 }];
     }) : [];
+    const suppliedDate = str(input.receivedAt);
+    const createdAt = suppliedDate && Number.isFinite(Date.parse(suppliedDate))
+      ? new Date(suppliedDate).toISOString() : new Date().toISOString();
+    // Imported history retains original dates; retries never overwrite local read state.
+    if (newTicket) ticket.createdAt = createdAt;
     const inserted = await store.reserveMessage(ticket, { id, ticketId: ticket.id, direction: 'incoming', status: 'received',
-      from, to, subject, text, createdAt: new Date().toISOString(), providerMessageId, inReplyTo, references, attachments });
+      from, to, subject, text, createdAt, providerMessageId, inReplyTo, references, attachments,
+      ...(input.read === true ? { readAt: new Date().toISOString() } : {}) });
     return json({ success: true, duplicate: !inserted, ticketId: ticket.id });
   }
 
@@ -145,7 +160,9 @@ export function createEngageEmailHandler(config: EmailHandlerConfig) {
         }
         if (request.method === 'GET') {
           const params = new URL(request.url).searchParams;
-          if (action === 'email_status') return json({ sender: config.sender, inboundEnabled: Boolean(config.inboundSecret && config.inboundSecret.length >= 32) });
+          if (action === 'email_status') return json({ sender: config.sender,
+            inboundEnabled: Boolean(config.inboundSecret && config.inboundSecret.length >= 32),
+            ...(config.inboxSource ? { inbox: await config.inboxSource.status(request) } : {}) });
           if (action === 'list_email_threads') {
             const folder = params.get('folder');
             if (folder !== 'inbox' && folder !== 'sent') return json({ error: 'Invalid folder.' }, 400);
@@ -158,12 +175,31 @@ export function createEngageEmailHandler(config: EmailHandlerConfig) {
           }
         }
         if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+        if (action === 'connect_email_inbox') {
+          if (!config.inboxSource?.connect) return json({ error: 'Inbox connection is not configured.' }, 503);
+          return await config.inboxSource.connect(request);
+        }
         let input: Record<string, unknown>;
         try {
           const body: unknown = await request.json();
           if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('Invalid body');
           input = body as Record<string, unknown>;
         } catch { return json({ error: 'Invalid email request.' }, 400); }
+        if (action === 'sync_email_inbox') {
+          if (!config.inboxSource) return json({ error: 'Inbox sync is not configured.' }, 503);
+          if (input.cursor !== undefined && (typeof input.cursor !== 'string' || input.cursor.length > 2000)) return json({ error: 'Invalid inbox cursor.' }, 400);
+          const batch = await config.inboxSource.pull(request, str(input.cursor) || undefined);
+          let imported = 0;
+          let duplicates = 0;
+          // Providers return newest first; reserve oldest first so reply references can join tickets.
+          for (const message of [...batch.messages].sort((a, b) => (a.receivedAt || '').localeCompare(b.receivedAt || ''))) {
+            const response = await receive({ ...message });
+            if (!response.ok) throw new EmailInboxError('Some messages could not be imported. Refresh to retry; saved messages are kept.', 502);
+            const result = await response.json();
+            if (result.duplicate) duplicates++; else imported++;
+          }
+          return json({ imported, duplicates, skipped: batch.skipped, nextCursor: batch.nextCursor });
+        }
         if (action === 'receive_email') return await receive(input);
         if (action === 'send_email' || action === 'send_reply') return await send(input, action === 'send_reply');
         if (action === 'mark_email_read') {
@@ -172,7 +208,8 @@ export function createEngageEmailHandler(config: EmailHandlerConfig) {
           return json({ success: true });
         }
         return json({ error: 'Unknown email action.' }, 400);
-      } catch {
+      } catch (error) {
+        if (error instanceof EmailInboxError) return json({ error: error.message }, error.status);
         return json({ error: 'Email storage is unavailable. Refresh the mailbox before attempting to send again.' }, 503);
       }
     },

@@ -63,9 +63,9 @@
   },
   "peerDependencies": {
     "lucide-react": ">=0.300.0",
+    "next": ">=14",
     "react": "^18.0.0 || ^19.0.0",
-    "react-dom": "^18.0.0 || ^19.0.0",
-    "next": ">=14"
+    "react-dom": "^18.0.0 || ^19.0.0"
   },
   "peerDependenciesMeta": {
     "next": {
@@ -73,16 +73,19 @@
     }
   },
   "devDependencies": {
+    "@types/html-to-text": "^9.0.4",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "lucide-react": "^0.563.0",
+    "next": "16.1.6",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "typescript": "^5.4.5",
-    "next": "16.1.6",
     "vitest": "^4.1.10"
   },
   "dependencies": {
-    "html-to-image": "^1.11.13"
+    "html-to-image": "^1.11.13",
+    "html-to-text": "^10.0.1",
+    "postal-mime": "^4.0.5"
   }
 }

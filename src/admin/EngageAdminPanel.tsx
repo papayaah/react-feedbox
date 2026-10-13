@@ -47,7 +47,7 @@ export interface EngageAdminPanelProps {
   /** Initial active admin tab */
   defaultTab?: 'inbox' | 'templates' | 'newsletter' | 'email';
   /** Mount the shared email inbox/composer/outbox inside the helpdesk. */
-  mailbox?: boolean | Omit<EmailDeskProps, 'apiEndpoint' | 'onOpenTicket' | 'onChanged'>;
+  mailbox?: boolean | Omit<EmailDeskProps, 'apiEndpoint' | 'onOpenTicket' | 'onChanged' | 'active'>;
   /** Custom handler when admin sends a reply email */
   onSendReply?: (ticketId: string, recipientEmail: string, replyText: string) => Promise<void>;
   /** Custom handler when admin saves an email template */
@@ -564,7 +564,7 @@ export const EngageAdminPanel: React.FC<EngageAdminPanelProps> = ({
       {/* Main Content Area */}
       <div className="rfw-admin-content" style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
         {mailbox && emailOpened && <div hidden={activeTab !== 'email'} style={{ width: '100%', minWidth: 0 }}>
-          <EmailDesk apiEndpoint={apiEndpoint} theme={theme} {...(typeof mailbox === 'object' ? mailbox : {})}
+          <EmailDesk apiEndpoint={apiEndpoint} theme={theme} {...(typeof mailbox === 'object' ? mailbox : {})} active={activeTab === 'email'}
             initialTicketId={emailTicketId} onChanged={() => { void fetchTickets(); }}
             onOpenTicket={ticket => openTicket(tickets.find(item => item.id === ticket.id) || { ...ticket, type: 'ticket' })} />
         </div>}

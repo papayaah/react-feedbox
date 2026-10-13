@@ -2,8 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, Inbox, Mail, RefreshCw, Send } from 'lucide-react';
-import type { EmailConversation, EmailDraft, EmailIdentity, EmailThread, EmailTicket } from '../../email/types';
-import { createEmailClient, type EmailClient } from './client';
+import type { EmailConversation, EmailDraft, EmailIdentity, EmailThread, EmailTicket, EmailInboxConnection } from '../../email/types';
+import { createEmailClient, EmailRequestError, type EmailClient } from './client';
 import { EmailComposer } from './EmailComposer';
 
 export interface EmailDeskProps {
@@ -14,10 +14,12 @@ export interface EmailDeskProps {
   initialTicketId?: string;
   onOpenTicket?: (ticket: EmailTicket) => void;
   onChanged?: () => void;
+  /** Pause fetching while a host keeps this panel mounted but hidden. */
+  active?: boolean;
 }
 const statusLabels = { pending: 'Sending', accepted: 'Accepted for delivery', failed: 'Failed', unknown: 'Unconfirmed', received: 'Received' };
 
-export function EmailDesk({ apiEndpoint = '/api/engage', client: customClient, theme = 'inherit', initialTicketId, onOpenTicket, onChanged }: EmailDeskProps) {
+export function EmailDesk({ apiEndpoint = '/api/engage', client: customClient, theme = 'inherit', initialTicketId, onOpenTicket, onChanged, active = true }: EmailDeskProps) {
   const client = useMemo(() => customClient || createEmailClient(apiEndpoint), [customClient, apiEndpoint]);
   const [view, setView] = useState<'inbox' | 'sent' | 'compose'>('inbox');
   const [folder, setFolder] = useState<'inbox' | 'sent'>('inbox');
@@ -30,24 +32,20 @@ export function EmailDesk({ apiEndpoint = '/api/engage', client: customClient, t
   const [search, setSearch] = useState('');
   const [revision, setRevision] = useState(0);
   const [opening, setOpening] = useState(false);
+  const [inbox, setInbox] = useState<EmailInboxConnection | undefined>();
+  const [syncing, setSyncing] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const [syncError, setSyncError] = useState('');
+  const [syncNotice, setSyncNotice] = useState('');
+  const [olderCursor, setOlderCursor] = useState<string | undefined>();
   const openSequence = useRef(0);
+  const syncGeneration = useRef(0);
+  const selectedId = useRef<string | undefined>(undefined);
   const drafts = useRef(new Map<string, EmailDraft>());
-
-  useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    setError('');
-    Promise.all([client.status(), client.listThreads(folder)]).then(([status, items]) => {
-      if (cancelled) return;
-      setSender(status.sender); setInboundEnabled(status.inboundEnabled); setThreads(items);
-    }).catch(cause => {
-      if (!cancelled) setError(cause instanceof Error ? cause.message : 'Unable to load email.');
-    }).finally(() => { if (!cancelled) setLoading(false); });
-    return () => { cancelled = true; };
-  }, [client, folder, revision]);
 
   const open = useCallback(async (id: string) => {
     const sequence = ++openSequence.current;
+    selectedId.current = id;
     setOpening(true);
     setError('');
     try {
@@ -62,16 +60,83 @@ export function EmailDesk({ apiEndpoint = '/api/engage', client: customClient, t
     } finally { if (sequence === openSequence.current) setOpening(false); }
   }, [client]);
 
+  useEffect(() => {
+    ++syncGeneration.current;
+    if (!active) return;
+    let cancelled = false;
+    setLoading(true);
+    setSyncing(false);
+    setError('');
+    async function load() {
+      try {
+        const [status, items] = await Promise.all([client.status(), client.listThreads(folder)]);
+        if (cancelled) return;
+        setSender(status.sender); setInboundEnabled(status.inboundEnabled); setInbox(status.inbox); setThreads(items);
+        setLoading(false);
+        // Show saved mail immediately while pulling new mail from the provider.
+        if (view === 'inbox' && status.inbox?.connected && client.syncInbox) {
+          setSyncing(true); setSyncError('');
+          try {
+            const result = await client.syncInbox();
+            const updated = await client.listThreads('inbox');
+            if (cancelled) return;
+            setThreads(updated); setOlderCursor(result.nextCursor);
+            setSyncNotice(`Synced at ${new Date().toLocaleTimeString()}. ${result.imported} new ${result.imported === 1 ? 'email' : 'emails'} imported.`);
+            if (selectedId.current) await open(selectedId.current);
+          } catch (cause) {
+            if (!cancelled) {
+              setSyncError(cause instanceof Error ? cause.message : 'Unable to sync the inbox. Saved email is still available.');
+              if (cause instanceof EmailRequestError && cause.status === 409) setInbox(current => current ? { ...current, connected: false } : current);
+              // A partial import may have saved messages before a provider/storage error.
+              const updated = await client.listThreads('inbox').catch(() => null);
+              if (updated && !cancelled) setThreads(updated);
+            }
+          } finally { if (!cancelled) setSyncing(false); }
+        } else if (view !== 'compose' && selectedId.current) await open(selectedId.current);
+      } catch (cause) { if (!cancelled) setError(cause instanceof Error ? cause.message : 'Unable to load email.'); }
+      finally { if (!cancelled) setLoading(false); }
+    }
+    void load();
+    return () => { cancelled = true; };
+  }, [active, client, folder, view, revision, open]);
+
   useEffect(() => { if (initialTicketId) void open(initialTicketId); }, [initialTicketId, open]);
 
   function chooseView(next: 'inbox' | 'sent' | 'compose') {
     ++openSequence.current;
+    ++syncGeneration.current;
     setOpening(false);
+    setSyncing(false);
     setView(next);
     if (next !== 'compose') {
-      if (next !== folder) setConversation(null);
+      if (next !== folder) { setConversation(null); selectedId.current = undefined; }
       setFolder(next);
+      if (next === view) setRevision(value => value + 1);
     }
+  }
+  async function connectInbox() {
+    if (!client.connectInbox || connecting) return;
+    setConnecting(true); setSyncError('');
+    try {
+      const result = await client.connectInbox();
+      const url = new URL(result.url, window.location.origin);
+      if (url.protocol !== 'https:' && url.origin !== window.location.origin) throw new Error('Invalid inbox connection URL.');
+      window.location.assign(url.toString());
+    } catch (cause) { setSyncError(cause instanceof Error ? cause.message : 'Unable to connect the inbox.'); }
+    finally { setConnecting(false); }
+  }
+  async function importOlder() {
+    if (!client.syncInbox || !olderCursor || syncing) return;
+    const generation = syncGeneration.current;
+    setSyncing(true); setSyncError('');
+    try {
+      const result = await client.syncInbox(olderCursor);
+      const updated = await client.listThreads('inbox');
+      if (generation !== syncGeneration.current) return;
+      setThreads(updated); setOlderCursor(result.nextCursor);
+      setSyncNotice(`${result.imported} older ${result.imported === 1 ? 'email' : 'emails'} imported.`);
+    } catch (cause) { if (generation === syncGeneration.current) setSyncError(cause instanceof Error ? cause.message : 'Unable to import older email. Refresh to retry.'); }
+    finally { if (generation === syncGeneration.current) setSyncing(false); }
   }
   function changed(id: string) {
     setRevision(value => value + 1);
@@ -90,12 +155,20 @@ export function EmailDesk({ apiEndpoint = '/api/engage', client: customClient, t
             </button>
           ))}
         </nav>
-        <button className="rfw-email-button" type="button" disabled={loading} onClick={() => {
-          setRevision(value => value + 1); if (conversation) void open(conversation.ticket.id);
-        }} aria-label="Refresh email"><RefreshCw size={14} aria-hidden="true" /></button>
+        <button className="rfw-email-button" type="button" disabled={loading || syncing || view === 'compose'} onClick={() => setRevision(value => value + 1)}
+          aria-label="Refresh email"><RefreshCw size={14} aria-hidden="true" />{syncing ? 'Syncing…' : 'Refresh'}</button>
       </div>
       {error && <p role="alert" className="rfw-email-notice rfw-email-error">{error}</p>}
-      {!inboundEnabled && !loading && !error && <p className="rfw-email-notice">Incoming email is not connected yet. Your administrator can connect an inbound email adapter.</p>}
+      {syncError && <p role="alert" className="rfw-email-notice rfw-email-error">{syncError}</p>}
+      {inbox && !inbox.connected && !loading && view === 'inbox' && <details className="rfw-email-notice">
+        <summary>Import from {inbox.provider === 'gmail' ? 'Gmail' : inbox.provider} (optional)</summary>
+        <p>This import is optional and does not set up your shared mailbox. It copies messages addressed to {inbox.mailbox} from an existing account.</p>
+        {inbox.provider === 'gmail' && <p>Google asks for read-only Gmail access; this inbox imports only business email.</p>}
+        {client.connectInbox && <button type="button" className="rfw-email-button" disabled={connecting} onClick={() => void connectInbox()}>{connecting ? 'Connecting…' : `Connect ${inbox.provider === 'gmail' ? 'Gmail' : inbox.provider}`}</button>}
+      </details>}
+      {inbox?.connected && view === 'inbox' && <p className="rfw-email-notice" role="status">{syncing ? 'Checking Gmail for business email…' : syncNotice || `Imports only messages addressed to ${inbox.mailbox}.`}
+        {olderCursor && <button type="button" className="rfw-email-button" disabled={syncing} onClick={() => void importOlder()}>Import older email</button>}</p>}
+      {!inboundEnabled && !inbox && !loading && !error && <p className="rfw-email-notice">Incoming email is not connected yet. Your administrator can connect an inbound email adapter.</p>}
       <div hidden={view !== 'compose'}>
         {sender ? <EmailComposer sender={sender} onSend={draft => client.send(draft)} onSent={changed} /> : <p className="rfw-email-empty">{loading ? 'Loading sender…' : 'Connect the email backend to compose messages.'}</p>}
       </div>
@@ -113,7 +186,7 @@ export function EmailDesk({ apiEndpoint = '/api/engage', client: customClient, t
         <div className="rfw-email-conversation" aria-busy={opening}>
           {opening ? <p className="rfw-email-empty">Opening conversation…</p> : conversation ? <>
             <header className="rfw-email-conversation-header">
-              <button className="rfw-email-button" type="button" onClick={() => { openSequence.current++; setConversation(null); }}><ArrowLeft size={14} />Back to list</button>
+              <button className="rfw-email-button" type="button" onClick={() => { openSequence.current++; selectedId.current = undefined; setOpening(false); setConversation(null); }}><ArrowLeft size={14} />Back to list</button>
               <h3>{conversation.ticket.subject}</h3><p className="rfw-email-muted">{conversation.ticket.userEmail}</p>
               {onOpenTicket && <button className="rfw-email-button" type="button" onClick={() => onOpenTicket(conversation.ticket)}>Open support ticket</button>}
             </header>

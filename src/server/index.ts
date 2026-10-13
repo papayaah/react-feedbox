@@ -4,6 +4,8 @@ import type { EmailMailboxConfig } from '../email/types';
 export { createEngageEmailHandler } from './email/handler';
 export { createMemoryEmailStore } from './email/memory-store';
 export { createBrevoEmailTransport, EmailDeliveryError } from './email/transport';
+export { createGmailInboxSource, GMAIL_READONLY_SCOPE } from './email/gmail-source';
+export { EmailInboxError } from './email/inbox-error';
 export type * from '../email/types';
 
 export interface StoredTicket {

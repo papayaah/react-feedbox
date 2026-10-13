@@ -178,6 +178,33 @@ other backends. `EmailComposer` is also exported and accepts `sender` and an
 `onSend(draft)` callback. Neither React component imports Next.js or contains
 application identities, API keys, or mailbox passwords.
 
+### Setup once for the application
+
+Helpdesk users do not configure an email account. The host owns one shared
+business mailbox, configures the outgoing provider and incoming route once,
+and grants access through its existing authentication. Users then open Inbox,
+refresh, compose, and reply. The server supplies the sender and Reply-to;
+users enter only the recipient, subject, and message when composing.
+
+For Cloudflare incoming mail and Brevo outgoing mail, the operator supplies
+the business address/name, the existing Brevo API key, the deployed helpdesk
+endpoint, and one shared inbound secret. The Worker setup below is an operator
+task, not a form that each helpdesk user needs to complete. Neither Gmail
+OAuth nor SMTP/IMAP passwords are needed for that workflow. A forwarded copy
+to Gmail is optional.
+
+Mounting a React component does not provision email infrastructure. An address
+on an operator-owned domain needs verified sending and incoming DNS routing
+before mail works. To offer immediate mailboxes to new tenants without DNS
+setup, a host must provision addresses on its own already-configured domain,
+with separate authorization and storage per tenant. Bring-your-own domains
+still require domain ownership verification and routing. This package does
+not provide a hosted mailbox-provisioning service.
+
+The Gmail adapter is optional for importing an existing inbox. Its connection
+appears in a collapsed import section rather than as a required onboarding
+step. Hosts can omit `inboxSource` entirely when new mail arrives by webhook.
+
 ### Backend and persistence
 
 For Next.js, configure the existing route handler:
@@ -245,11 +272,54 @@ Message-ID retries are deduplicated. Referenced replies join an existing ticket
 only when the sender matches that ticket's contact; unrelated senders create a
 new ticket. Bodies render as plain text, never executable email HTML. This
 initial version lists attachment metadata; the forwarded mailbox copy retains
-attachment files. It does not synchronize Gmail read states, ingest historic
-Gmail mail, or provide delivery/bounce webhooks.
+attachment files. It does not synchronize Gmail read states or provide
+delivery/bounce webhooks. Existing Gmail messages can be imported with the
+optional pull adapter below.
 
 A deployable [Cloudflare Email Worker example](examples/cloudflare-email-worker/README.md)
 parses MIME, converts HTML-only emails to text, optionally forwards a complete
 copy to your existing mailbox, and stores failed ingestion in KV for scheduled
 retry. Configure and deploy that adapter separately; enabling the React UI does
 not change domain routing.
+
+### Pull existing business mail from Gmail
+
+`createGmailInboxSource` imports only inbox messages addressed to your configured
+business mailbox. It searches by recipient/delivery address and checks exact
+recipient headers before requesting message bodies. Personal mail, sent mail,
+spam, trash, and archived mail are excluded. All Gmail requests are read-only;
+sending still uses your configured email transport.
+
+```ts
+import { createGmailInboxSource } from '@reactkits.dev/react-engage/email-server';
+
+const inboxSource = createGmailInboxSource({
+  mailbox: 'hello@your-domain.example',
+  getAccessToken: async request => getAuthorizedGoogleToken(request),
+  // Optional: return your OAuth-start response, retaining its state cookies.
+  connect: async request => beginGoogleConsent(request),
+});
+
+// Add inboxSource alongside store in your server's mailbox configuration.
+```
+
+Enable the Gmail API for the Google Cloud OAuth project and request
+`https://www.googleapis.com/auth/gmail.readonly` only when the admin chooses
+Connect Gmail. Google grants read access to the Gmail account; the application
+filters imports to the configured business address. Keep access/refresh tokens
+server-side. Existing Google sign-in can request this additional scope; a Gmail
+password, app password, and second OAuth application are not required.
+
+The workspace shows saved messages immediately, then pulls the newest page
+when Inbox opens and on Refresh. It pauses while hidden in the parent helpdesk.
+Each page contains up to 50 matching Gmail messages by default; Import older
+email follows the provider's cursor. Original timestamps, Message-IDs, reply
+references, text bodies, and attachment metadata are preserved. Refreshes
+deduplicate both earlier imports and messages received through a Worker.
+Gmail's initial read state is copied on import; later reading in the helpdesk
+does not change Gmail, and repeated imports preserve the helpdesk's read state.
+
+Custom `EmailInboxSource` adapters can use other providers. Custom `EmailClient`
+implementations may implement `syncInbox` and `connectInbox` to support the same
+UI. Hosts control the number of saved conversations returned by `listThreads`;
+TradingDiary currently displays the 100 most recent conversations per folder.
